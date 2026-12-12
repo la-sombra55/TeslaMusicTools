@@ -238,3 +238,7 @@ data/import_history.json
 # Per-machine settings (last library folder)
 
 data/settings.json
+
+# macOS Finder metadata
+
+.DS_Store
