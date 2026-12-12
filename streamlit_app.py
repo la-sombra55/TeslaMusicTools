@@ -21,7 +21,15 @@ from tesla_music.audio_quality import (
     LOW_BITRATE_THRESHOLD_KBPS,
     summarize_bitrate_quality,
 )
-from tesla_music.backup import count_backup_files, get_backup_library_path, list_backup_sessions
+from tesla_music.backup import (
+    CLEANUP_EXACT_COPIES,
+    count_backup_files,
+    delete_backup_session,
+    find_original_copies,
+    get_backup_library_path,
+    list_backup_sessions,
+    suggest_backup_cleanup,
+)
 from tesla_music.disk_info import format_bytes, get_volume_status
 from tesla_music.drm_files import apply_drm_moves, build_drm_plan, find_drm_songs
 from tesla_music.duplicates import (
@@ -72,6 +80,8 @@ from tesla_music.recommendations import (
 )
 from tesla_music.restore import apply_restore, build_restore_plan
 from tesla_music.scanner import scan_library
+from tesla_music.settings import get_last_library_path, save_last_library_path
+from tesla_music.storage import STORAGE_WARNING_BYTES, folder_size, summarize_app_storage
 
 DEFAULT_LIBRARY_PATH = "data/input"
 
@@ -91,18 +101,25 @@ def _format_eta(seconds):
     return f"{minutes}:{seconds:02d}"
 
 
-def _format_backup_session_label(session, current_library_path, earliest_session_for_current_library):
+def _format_backup_session_time(session):
     try:
         timestamp = datetime.strptime(session, "%Y%m%d_%H%M%S")
-        hour_12 = timestamp.hour % 12 or 12
-        period = "AM" if timestamp.hour < 12 else "PM"
-        when = f"{timestamp:%B} {timestamp.day}, {timestamp.year} at {hour_12}:{timestamp:%M:%S} {period}"
     except ValueError:
-        when = session
+        return session
+
+    hour_12 = timestamp.hour % 12 or 12
+    period = "AM" if timestamp.hour < 12 else "PM"
+
+    return f"{timestamp:%B} {timestamp.day}, {timestamp.year} at {hour_12}:{timestamp:%M:%S} {period}"
+
+
+def _format_backup_session_label(session, current_library_path, earliest_session_for_current_library):
+    when = _format_backup_session_time(session)
 
     file_count = count_backup_files(session)
     plural = "s" if file_count != 1 else ""
-    label = f"{when} — {file_count} file{plural}"
+    session_bytes, _ = folder_size(Path("data/backups") / session)
+    label = f"{when} — {file_count} file{plural}, {format_bytes(session_bytes)}"
 
     backup_library_path = get_backup_library_path(session)
 
@@ -318,6 +335,240 @@ def _folder_picker_input(label, key, default_value, prompt="Select a folder"):
         st.text_input(label, key=key, label_visibility="collapsed")
 
     return st.session_state[key]
+
+
+def _open_in_finder(path):
+    try:
+        subprocess.run(["open", str(path)], timeout=10)
+    except Exception:
+        st.error(f"Couldn't open {path} in Finder.")
+
+
+def _render_storage_warning(storage_summary):
+    """
+    Shown at the top of every page when one of the app's own folders has
+    grown past the warning size, so it gets noticed without having to go
+    looking on the Restore tab.
+    """
+    large = [folder for folder in storage_summary if folder["is_large"]]
+
+    if not large:
+        return
+
+    details = ", ".join(f"{folder['name']} ({format_bytes(folder['bytes'])})" for folder in large)
+
+    st.warning(
+        f"⚠️ This app's saved files are taking up a lot of space: {details}. "
+        "See **Restore → Storage used by this app** to review them, including "
+        "backups that are safe to delete."
+    )
+
+
+def _render_app_storage(storage_summary):
+    st.subheader("Storage used by this app")
+
+    total = sum(folder["bytes"] for folder in storage_summary)
+    st.caption(
+        f"{format_bytes(total)} in total. Folders over "
+        f"{format_bytes(STORAGE_WARNING_BYTES)} are flagged. These are copies the "
+        "app made — your music library isn't counted here."
+    )
+
+    for folder in storage_summary:
+        with st.container(border=True):
+            info_col, button_col = st.columns([4, 1])
+
+            with info_col:
+                flag = " ⚠️" if folder["is_large"] else ""
+                plural = "s" if folder["file_count"] != 1 else ""
+                st.markdown(
+                    f"**{folder['name']}**{flag} — {format_bytes(folder['bytes'])}, "
+                    f"{folder['file_count']} file{plural}"
+                )
+                st.caption(folder["description"])
+
+            existing = [path for path in folder["paths"] if Path(path).is_dir()]
+
+            with button_col:
+                if existing and st.button("Open in Finder", key=f"open_storage_{folder['name']}"):
+                    for path in existing:
+                        _open_in_finder(Path(path).resolve())
+
+
+def _render_delete_backup(session, session_label):
+    """
+    Deletes one backup session after confirmation. If the session holds the
+    only pre-change copy of any song (see find_original_copies), says so and
+    requires a second, explicit confirmation.
+    """
+    st.subheader("Delete this backup")
+
+    session_bytes, _ = folder_size(Path("data/backups") / session)
+    originals = find_original_copies(session)
+
+    st.caption(
+        f"Frees {format_bytes(session_bytes)}. Deleting is permanent — it skips "
+        "the Trash — and you won't be able to restore from this backup afterwards."
+    )
+
+    if originals:
+        plural = "s" if len(originals) != 1 else ""
+        is_are, copy_copies = ("is", "copy") if len(originals) == 1 else ("are", "copies")
+        st.warning(
+            f"⚠️ {len(originals)} file{plural} in this backup {is_are} the **only "
+            f"{copy_copies} from before this app first changed {'it' if len(originals) == 1 else 'them'}**. "
+            "No other backup has them, so deleting this one means you can never get "
+            "those originals back."
+        )
+
+        with st.expander(f"Show the {len(originals)} original file{plural}"):
+            for path in originals:
+                st.caption(path.name)
+
+    else:
+        st.success(
+            "✅ Every file here is also in an earlier backup, so no original copies "
+            "are lost by deleting this one."
+        )
+
+    confirm_delete = st.checkbox(
+        "I understand this backup will be permanently deleted",
+        key=f"confirm_delete_backup_{session}",
+    )
+
+    confirm_originals = True
+
+    if originals:
+        confirm_originals = st.checkbox(
+            "I also understand I'm deleting the only copies of the original files listed above",
+            key=f"confirm_delete_originals_{session}",
+        )
+
+    if st.button(
+        "Delete Backup",
+        key=f"delete_backup_{session}",
+        disabled=not (confirm_delete and confirm_originals),
+    ):
+        try:
+            delete_backup_session(session)
+        except Exception as error:
+            st.error(f"Couldn't delete this backup: {error}")
+            return
+
+        restore_plan = st.session_state.get("restore_plan")
+
+        if restore_plan is not None and restore_plan["backup_session"] == session:
+            del st.session_state["restore_plan"]
+
+        st.session_state["deleted_backup_message"] = (
+            f"Deleted the backup from {session_label} and freed {format_bytes(session_bytes)}."
+        )
+        st.rerun()
+
+
+@st.cache_data(ttl=600, show_spinner="Checking backups for duplicate copies...")
+def _cached_backup_cleanup_suggestions(sessions):
+    # `sessions` is only the cache key: deleting or adding a backup changes
+    # it, so suggestions are recomputed instead of going stale.
+    return suggest_backup_cleanup()
+
+
+def _render_backup_cleanup_suggestions(sessions):
+    st.subheader("Suggested backups to delete")
+
+    if not sessions:
+        st.caption("No backups yet.")
+        return
+
+    suggestions = _cached_backup_cleanup_suggestions(tuple(sessions))
+
+    if not suggestions:
+        st.caption(
+            "Nothing to suggest — every backup holds the only copy of at least one "
+            "song from before this app first changed it."
+        )
+        return
+
+    st.caption(
+        "Every song in these backups was already backed up earlier, so deleting "
+        "them never loses an original copy. Exact copies are selected for you; "
+        "the others hold a few in-between versions — tick them too if you don't "
+        "need to undo back to exactly that point."
+    )
+
+    selected = []
+
+    for suggestion in suggestions:
+        session = suggestion["session"]
+        plural = "s" if suggestion["file_count"] != 1 else ""
+        is_exact = suggestion["kind"] == CLEANUP_EXACT_COPIES
+
+        if is_exact:
+            note = "Exact copies of earlier backups — deleting loses nothing."
+        else:
+            changed = suggestion["changed_count"]
+            note = (
+                f"Originals are safe in earlier backups, but {changed} file"
+                f"{'s are' if changed != 1 else ' is an'} in-between version"
+                f"{'s' if changed != 1 else ''} you couldn't go back to afterwards."
+            )
+
+        if st.checkbox(
+            f"{_format_backup_session_time(session)} — {suggestion['file_count']} "
+            f"file{plural}, {format_bytes(suggestion['bytes'])}",
+            value=is_exact,
+            key=f"cleanup_suggestion_{session}",
+        ):
+            selected.append(suggestion)
+
+        st.caption(note)
+
+    if not selected:
+        return
+
+    selected_bytes = sum(suggestion["bytes"] for suggestion in selected)
+    count = len(selected)
+    plural = "s" if count != 1 else ""
+
+    confirm = st.checkbox(
+        f"I understand the {count} selected backup{plural} will be permanently deleted",
+        key="confirm_cleanup_suggestions",
+    )
+
+    if st.button(
+        f"Delete {count} Backup{plural} ({format_bytes(selected_bytes)})",
+        key="delete_cleanup_suggestions",
+        disabled=not confirm,
+    ):
+        failed = []
+        freed_bytes = 0
+
+        for suggestion in selected:
+            try:
+                delete_backup_session(suggestion["session"])
+                freed_bytes += suggestion["bytes"]
+            except Exception as error:
+                failed.append(f"{_format_backup_session_time(suggestion['session'])}: {error}")
+
+        deleted_sessions = {s["session"] for s in selected}
+        restore_plan = st.session_state.get("restore_plan")
+
+        if restore_plan is not None and restore_plan["backup_session"] in deleted_sessions:
+            del st.session_state["restore_plan"]
+
+        st.session_state.pop("confirm_cleanup_suggestions", None)
+
+        deleted = count - len(failed)
+        message = (
+            f"Deleted {deleted} backup{'s' if deleted != 1 else ''} and freed about "
+            f"{format_bytes(freed_bytes)}."
+        )
+
+        if failed:
+            message += " Some couldn't be deleted: " + "; ".join(failed)
+
+        st.session_state["deleted_backup_message"] = message
+        st.rerun()
 
 
 def _print_apply_results(results):
@@ -2572,6 +2823,9 @@ CLEAN_UP_TOOLS = {
 st.set_page_config(page_title="Tesla Music Tools", page_icon="🚗")
 st.title("🚗 Tesla Music Tools")
 
+app_storage_summary = summarize_app_storage()
+_render_storage_warning(app_storage_summary)
+
 tab_import, tab_review, tab_cleanup_tools, tab_restore, tab_export = st.tabs(
     ["Import", "Review", "Clean Up Tools", "Restore", "Export"]
 )
@@ -2587,7 +2841,7 @@ with tab_import:
     _folder_picker_input(
         "Library folder",
         key="library_path_input",
-        default_value=DEFAULT_LIBRARY_PATH,
+        default_value=get_last_library_path() or DEFAULT_LIBRARY_PATH,
         prompt="Select your music library folder",
     )
 
@@ -2604,6 +2858,7 @@ with tab_import:
 
         else:
             _run_import(library_path)
+            save_last_library_path(library_path)
 
             songs_scanned = st.session_state["report"]["songs_scanned"]
             drm_count = st.session_state.get("drm_plan", {"total_files": 0})["total_files"]
@@ -2793,6 +3048,11 @@ with tab_cleanup_tools:
 with tab_restore:
     st.header("Restore")
 
+    deleted_backup_message = st.session_state.pop("deleted_backup_message", None)
+
+    if deleted_backup_message:
+        st.success(deleted_backup_message)
+
     sessions = list_backup_sessions()
 
     if not sessions:
@@ -2850,6 +3110,15 @@ with tab_restore:
                     message += f" {failed} failed."
 
                 st.success(message)
+
+        st.divider()
+        _render_delete_backup(session, _format_backup_session_time(session))
+
+    st.divider()
+    _render_app_storage(app_storage_summary)
+
+    st.divider()
+    _render_backup_cleanup_suggestions(sessions)
 
 with tab_export:
     st.header("Export")

@@ -235,3 +235,6 @@ data/playlists/
 # Import history log (personal file paths from every import)
 
 data/import_history.json
+# Per-machine settings (last library folder)
+
+data/settings.json

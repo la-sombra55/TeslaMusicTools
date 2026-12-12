@@ -144,3 +144,120 @@ def test_get_backup_library_path_returns_none_when_never_recorded(tmp_path, monk
     (tmp_path / "data/backups/20260806_120000").mkdir(parents=True)
 
     assert get_backup_library_path("20260806_120000") is None
+
+
+def _make_session(tmp_path, session, files):
+    for relative in files:
+        path = tmp_path / "data/backups" / session / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"audio")
+
+
+def test_find_original_copies_skips_files_backed_up_earlier(tmp_path, monkeypatch):
+    from tesla_music.backup import find_original_copies
+
+    monkeypatch.chdir(tmp_path)
+    _make_session(tmp_path, "20260901_100000", ["Volumes/MUSIC/Music/a.mp3"])
+    _make_session(
+        tmp_path,
+        "20260902_100000",
+        ["Volumes/MUSIC/MUSIC/a.mp3", "Volumes/MUSIC/Music/b.mp3"],
+    )
+
+    assert [p.name for p in find_original_copies("20260901_100000")] == ["a.mp3"]
+    # a.mp3 was already backed up (under a different-case spelling of the
+    # same folder), so only b.mp3 is an original here.
+    assert [p.name for p in find_original_copies("20260902_100000")] == ["b.mp3"]
+
+
+def test_find_original_copies_ignores_later_sessions(tmp_path, monkeypatch):
+    from tesla_music.backup import find_original_copies
+
+    monkeypatch.chdir(tmp_path)
+    _make_session(tmp_path, "20260901_100000", ["x/a.mp3"])
+    _make_session(tmp_path, "20260902_100000", ["x/a.mp3"])
+
+    assert [p.name for p in find_original_copies("20260901_100000")] == ["a.mp3"]
+
+
+def test_delete_backup_session_removes_only_that_session(tmp_path, monkeypatch):
+    from tesla_music.backup import delete_backup_session
+
+    monkeypatch.chdir(tmp_path)
+    _make_session(tmp_path, "20260901_100000", ["x/a.mp3"])
+    _make_session(tmp_path, "20260902_100000", ["x/b.mp3"])
+
+    delete_backup_session("20260901_100000")
+
+    assert list_backup_sessions() == ["20260902_100000"]
+
+
+def test_delete_backup_session_rejects_unknown_or_escaping_names(tmp_path, monkeypatch):
+    import pytest
+
+    from tesla_music.backup import delete_backup_session
+
+    monkeypatch.chdir(tmp_path)
+    _make_session(tmp_path, "20260901_100000", ["x/a.mp3"])
+    (tmp_path / "data/input").mkdir(parents=True)
+
+    for bad in ["20260999_000000", "..", "../input", ""]:
+        with pytest.raises(ValueError):
+            delete_backup_session(bad)
+
+    assert (tmp_path / "data/input").is_dir()
+    assert list_backup_sessions() == ["20260901_100000"]
+
+
+def test_suggest_backup_cleanup_classifies_sessions(tmp_path, monkeypatch):
+    from tesla_music.backup import (
+        CLEANUP_EXACT_COPIES,
+        CLEANUP_NO_ORIGINALS,
+        suggest_backup_cleanup,
+    )
+
+    monkeypatch.chdir(tmp_path)
+
+    def write(session, relative, data):
+        path = tmp_path / "data/backups" / session / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+
+    # First backups: originals, never suggested.
+    write("20260901_100000", "Volumes/MUSIC/Music/a.mp3", b"original a")
+    write("20260901_100000", "Volumes/MUSIC/Music/b.mp3", b"original b")
+    # Same files, same bytes (different-case folder): exact copies.
+    write("20260902_100000", "Volumes/MUSIC/MUSIC/a.mp3", b"original a")
+    # Same files, but b is an edited in-between version.
+    write("20260903_100000", "Volumes/MUSIC/Music/a.mp3", b"original a")
+    write("20260903_100000", "Volumes/MUSIC/Music/b.mp3", b"edited b")
+    # Contains a new song: holds an original, never suggested.
+    write("20260904_100000", "Volumes/MUSIC/Music/a.mp3", b"original a")
+    write("20260904_100000", "Volumes/MUSIC/Music/c.mp3", b"original c")
+
+    suggestions = {s["session"]: s for s in suggest_backup_cleanup()}
+
+    assert set(suggestions) == {"20260902_100000", "20260903_100000"}
+    assert suggestions["20260902_100000"]["kind"] == CLEANUP_EXACT_COPIES
+    assert suggestions["20260903_100000"]["kind"] == CLEANUP_NO_ORIGINALS
+    assert suggestions["20260903_100000"]["changed_count"] == 1
+    assert suggestions["20260903_100000"]["file_count"] == 2
+
+
+def test_suggest_backup_cleanup_matches_any_earlier_copy(tmp_path, monkeypatch):
+    from tesla_music.backup import CLEANUP_EXACT_COPIES, suggest_backup_cleanup
+
+    monkeypatch.chdir(tmp_path)
+
+    for session, data in [
+        ("20260901_100000", b"v1"),
+        ("20260902_100000", b"v2"),
+        ("20260903_100000", b"v1"),  # matches the first backup, not the latest
+    ]:
+        path = tmp_path / "data/backups" / session / "x/a.mp3"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+
+    suggestions = {s["session"]: s["kind"] for s in suggest_backup_cleanup()}
+
+    assert suggestions["20260903_100000"] == CLEANUP_EXACT_COPIES
